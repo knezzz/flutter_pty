@@ -25,6 +25,7 @@ pid_t pty_forkpty(
 
     if (grantpt(ptm) || unlockpt(ptm))
     {
+        close(ptm);
         return -1;
     }
 
@@ -32,12 +33,14 @@ pid_t pty_forkpty(
 
     if ((devname = ptsname(ptm)) == NULL)
     {
+        close(ptm);
         return -1;
     }
 
     int pts = open(devname, O_RDWR | O_NOCTTY);
     if (pts < 0)
     {
+        close(ptm);
         return -1;
     }
 
@@ -55,6 +58,8 @@ pid_t pty_forkpty(
 
     if (pid < 0)
     {
+        close(pts);
+        close(ptm);
         return -1;
     }
 
@@ -79,6 +84,13 @@ pid_t pty_forkpty(
         if (slave)
         {
             *slave = pts;
+        }
+        else
+        {
+            // The parent only uses the master side. Keeping the slave open here
+            // would leak a file descriptor per pty and stop the master from ever
+            // reading EOF/EIO when the child exits.
+            close(pts);
         }
     }
 

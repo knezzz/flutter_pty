@@ -1,7 +1,9 @@
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <pthread.h>
 #include <unistd.h>
@@ -26,10 +28,16 @@ typedef struct PtyHandle
 
     bool ackRead;
 
+    // Guards ptm: the read thread closes it (and sets it to -1) once the child
+    // side is gone, while write/resize may run on the Dart thread.
+    pthread_mutex_t fd_mutex;
+
 } PtyHandle;
 
 typedef struct ReadLoopOptions
 {
+    PtyHandle *handle;
+
     int fd;
 
     pthread_mutex_t *mutex;
@@ -60,7 +68,14 @@ static void *read_loop(void *arg)
 
         if (n < 0)
         {
-            // TODO: handle error
+            if (errno == EINTR)
+            {
+                if (options->waitForReadAck)
+                {
+                    pthread_mutex_unlock(options->mutex);
+                }
+                continue;
+            }
             break;
         }
 
@@ -78,12 +93,27 @@ static void *read_loop(void *arg)
         Dart_PostCObject_DL(options->port, &result);
     }
 
+    // Every slave descriptor is closed (the child and its descendants are gone):
+    // release the master so the pty device and the descriptor are not leaked.
+    PtyHandle *handle = options->handle;
+    pthread_mutex_lock(&handle->fd_mutex);
+    if (handle->ptm >= 0)
+    {
+        close(handle->ptm);
+        handle->ptm = -1;
+    }
+    pthread_mutex_unlock(&handle->fd_mutex);
+
+    free(options);
+
     return NULL;
 }
 
-static void start_read_thread(int fd, Dart_Port port, pthread_mutex_t *mutex, bool waitForReadAck)
+static void start_read_thread(PtyHandle *handle, int fd, Dart_Port port, pthread_mutex_t *mutex, bool waitForReadAck)
 {
     ReadLoopOptions *options = malloc(sizeof(ReadLoopOptions));
+
+    options->handle = handle;
 
     options->fd = fd;
 
@@ -96,6 +126,7 @@ static void start_read_thread(int fd, Dart_Port port, pthread_mutex_t *mutex, bo
     pthread_t _thread;
 
     pthread_create(&_thread, NULL, &read_loop, options);
+    pthread_detach(_thread);
 }
 
 typedef struct WaitExitOptions
@@ -123,6 +154,8 @@ static void *wait_exit_thread(void *arg)
         Dart_PostInteger_DL(options->port, -WTERMSIG(status));
     }
 
+    free(options);
+
     return NULL;
 }
 
@@ -137,6 +170,7 @@ static void start_wait_exit_thread(int pid, Dart_Port port)
     pthread_t _thread;
 
     pthread_create(&_thread, NULL, &wait_exit_thread, options);
+    pthread_detach(_thread);
 }
 
 static void set_environment(char **environment)
@@ -186,6 +220,8 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
         {
             perror("execvp");
         }
+        // Never fall through into the parent's code in the child.
+        _exit(127);
     }
 
     PtyHandle *handle = (PtyHandle *)malloc(sizeof(PtyHandle));
@@ -193,9 +229,10 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
     handle->ptm = ptm;
     handle->pid = pid;
     pthread_mutex_init(&handle->mutex, NULL);
+    pthread_mutex_init(&handle->fd_mutex, NULL);
     handle->ackRead = options->ackRead;
 
-    start_read_thread(ptm, options->stdout_port, &handle->mutex, options->ackRead);
+    start_read_thread(handle, ptm, options->stdout_port, &handle->mutex, options->ackRead);
 
     start_wait_exit_thread(pid, options->exit_port);
 
@@ -204,7 +241,12 @@ FFI_PLUGIN_EXPORT PtyHandle *pty_create(PtyOptions *options)
 
 FFI_PLUGIN_EXPORT void pty_write(PtyHandle *handle, char *buffer, int length)
 {
-    write(handle->ptm, buffer, length);
+    pthread_mutex_lock(&handle->fd_mutex);
+    if (handle->ptm >= 0)
+    {
+        write(handle->ptm, buffer, length);
+    }
+    pthread_mutex_unlock(&handle->fd_mutex);
 }
 
 FFI_PLUGIN_EXPORT void pty_ack_read(PtyHandle *handle)
@@ -223,7 +265,10 @@ FFI_PLUGIN_EXPORT int pty_resize(PtyHandle *handle, int rows, int cols)
     ws.ws_row = rows;
     ws.ws_col = cols;
 
-    return ioctl(handle->ptm, TIOCSWINSZ, &ws);
+    pthread_mutex_lock(&handle->fd_mutex);
+    int result = handle->ptm >= 0 ? ioctl(handle->ptm, TIOCSWINSZ, &ws) : -1;
+    pthread_mutex_unlock(&handle->fd_mutex);
+    return result;
 }
 
 FFI_PLUGIN_EXPORT int pty_getpid(PtyHandle *handle)
